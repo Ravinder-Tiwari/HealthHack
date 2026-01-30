@@ -16,5 +16,6 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: true, // Helpful for debugging
-  }
+  },
+  base:process.env.VIET_BASE_PATH || '/HealthHack',
 })
