@@ -1,16 +1,15 @@
 // src/services/api/geminiService.js
 import axios from 'axios';
 
-// Updated to use the correct model endpoint
-const GEMINI_API_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent';
+
+// // Updated to use the correct model endpoint
 
 class GeminiService {
+  lastRequestTime = 0;
+  minInterval = 3000;
   constructor() {
-    this.apiKey = import.meta.env.VITE_GEMINI_API_KEY;
-    
-    if (!this.apiKey) {
-      console.warn('Gemini API key not found. Using mock responses.');
-    }
+    this.backendUrl =
+      import.meta.env.VITE_BACKEND_URL || "http://localhost:5000";
   }
 
   // NEW: Emergency detection method
@@ -142,175 +141,110 @@ class GeminiService {
     return { isEmergency: false, level: 'none', type: null };
   }
 
-  async analyzeSymptoms(patientData) {
-    // Check for emergency first
-    const emergencyCheck = this.detectEmergency(patientData);
-    if (emergencyCheck.isEmergency) {
-      return {
-        isEmergency: true,
-        emergencyData: emergencyCheck,
-        urgencyLevel: 'emergency',
-        possibleConditions: [
-          {
-            condition: 'EMERGENCY SITUATION DETECTED',
-            probability: emergencyCheck.confidence * 100,
-            description: emergencyCheck.reason
-          }
-        ],
-        recommendations: [
-          {
-            action: 'Call emergency services immediately',
-            priority: 'critical'
-          },
-          {
-            action: 'Do not delay seeking professional medical help',
-            priority: 'critical'
-          }
-        ],
-        whenToSeekHelp: [
-          'Immediately - this is a potential emergency',
-          'Call 911 (US) or 108 (India) now'
-        ],
-        disclaimer: 'EMERGENCY DETECTED: Seek immediate professional medical attention.'
-      };
-    }
+async analyzeSymptoms(patientData) {
+  /* -------------------------------------------------
+     0. DEV MODE BYPASS
+     ------------------------------------------------- */
+  if (import.meta.env.DEV && !import.meta.env.VITE_USE_BACKEND_AI) {
+  return this.getMockResponse(patientData);
+}
 
-    // If no emergency, continue with normal analysis
-    if (!this.apiKey) {
+
+  /* -------------------------------------------------
+     1. LOCAL RATE LIMIT
+     ------------------------------------------------- */
+  const now = Date.now();
+  // if (now - this.lastRequestTime < this.minInterval) {
+  //   return this.getMockResponse(patientData);
+  // }
+  this.lastRequestTime = now;
+
+  /* -------------------------------------------------
+     2. EMERGENCY CHECK (NO API CALL)
+     ------------------------------------------------- */
+  const emergencyCheck = this.detectEmergency(patientData);
+  if (emergencyCheck.isEmergency) {
+    return {
+      isEmergency: true,
+      emergencyData: emergencyCheck,
+      urgencyLevel: 'emergency',
+      possibleConditions: [
+        {
+          condition: 'EMERGENCY SITUATION DETECTED',
+          probability: Math.round(emergencyCheck.confidence * 100),
+          description: emergencyCheck.reason
+        }
+      ],
+      recommendations: [
+        { action: 'Call emergency services immediately', priority: 'critical' }
+      ],
+      whenToSeekHelp: ['Immediately'],
+      disclaimer: 'Seek emergency medical help now.'
+    };
+  }
+
+  /* -------------------------------------------------
+     3. BUILD PROMPT
+     ------------------------------------------------- */
+  const prompt = this.buildMedicalPrompt(patientData);
+
+  /* -------------------------------------------------
+     4. ALWAYS CALL YOUR BACKEND (THIS IS IT 👇)
+     ------------------------------------------------- */
+  try {
+    const response = await axios.post(
+  "http://localhost:5000/api/gemini/analyze",
+  { prompt },
+  {
+    headers: { "Content-Type": "application/json" },
+    timeout: 15000
+  }
+);
+
+    const aiText =
+  response.data?.text ||
+  response.data?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+
+    if (!aiText) {
       return this.getMockResponse(patientData);
     }
 
-    try {
-      const prompt = this.buildMedicalPrompt(patientData);
-      
-      const response = await axios.post(
-        `${GEMINI_API_URL}?key=${this.apiKey}`,
-        {
-          contents: [{
-            parts: [{
-              text: prompt
-            }]
-          }],
-          generationConfig: {
-            temperature: 0.3,
-            topK: 1,
-            topP: 1,
-            maxOutputTokens: 1000,
-          },
-          safetySettings: [
-            {
-              category: "HARM_CATEGORY_HARASSMENT",
-              threshold: "BLOCK_MEDIUM_AND_ABOVE"
-            },
-            {
-              category: "HARM_CATEGORY_HATE_SPEECH",
-              threshold: "BLOCK_MEDIUM_AND_ABOVE"
-            },
-            {
-              category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-              threshold: "BLOCK_MEDIUM_AND_ABOVE"
-            },
-            {
-              category: "HARM_CATEGORY_DANGEROUS_CONTENT",
-              threshold: "BLOCK_MEDIUM_AND_ABOVE"
-            }
-          ]
-        },
-        {
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        }
-      );
+    const parsed = this.parseAIResponse(aiText);
 
-      const aiResponse = response.data.candidates[0].content.parts[0].text;
-      const parsedResponse = this.parseAIResponse(aiResponse);
-      
-      // Add emergency flag to normal responses
-      return {
-        ...parsedResponse,
-        isEmergency: false
-      };
+    return {
+      ...parsed,
+      isEmergency: false
+    };
 
-    } catch (error) {
-      console.error('Gemini API Error:', error);
-      
-      // Handle specific API errors
-      if (error.response?.status === 429) {
-        console.error('Rate limit exceeded. Using fallback response.');
-      } else if (error.response?.status === 400) {
-        console.error('Invalid request. Check API key and request format.');
-      } else if (error.response?.status === 404) {
-        console.error('API endpoint not found. Check model name and URL.');
-      }
-      
-      // Fallback to mock response on API failure
-      const mockResponse = this.getMockResponse(patientData);
-      return {
-        ...mockResponse,
-        isEmergency: false
-      };
-    }
-  }
+  } catch (error) {
+  console.error(error);
+  return this.getMockResponse(patientData);
+}
+
+}
+
+
+
 
   // Chat functionality for follow-up questions
   async getChatResponse(userMessage, context = {}) {
-    if (!this.apiKey) {
-      console.log('Gemini API key not found. Using mock chat response.');
-      return this.getMockChatResponse(userMessage);
-    }
+  try {
+    const prompt = this.buildChatPrompt(userMessage, context);
 
-    try {
-      const prompt = this.buildChatPrompt(userMessage, context);
-      
-      const response = await axios.post(
-        `${GEMINI_API_URL}?key=${this.apiKey}`,
-        {
-          contents: [{
-            parts: [{
-              text: prompt
-            }]
-          }],
-          generationConfig: {
-            temperature: 0.4,
-            topK: 32,
-            topP: 1,
-            maxOutputTokens: 800,
-          },
-          safetySettings: [
-            {
-              category: "HARM_CATEGORY_HARASSMENT",
-              threshold: "BLOCK_MEDIUM_AND_ABOVE"
-            },
-            {
-              category: "HARM_CATEGORY_HATE_SPEECH",
-              threshold: "BLOCK_MEDIUM_AND_ABOVE"
-            },
-            {
-              category: "HARM_CATEGORY_SEXUALLY_EXPLICIT",
-              threshold: "BLOCK_MEDIUM_AND_ABOVE"
-            },
-            {
-              category: "HARM_CATEGORY_DANGEROUS_CONTENT",
-              threshold: "BLOCK_MEDIUM_AND_ABOVE"
-            }
-          ]
-        },
-        {
-          headers: {
-            'Content-Type': 'application/json',
-          },
-        }
-      );
+    const response = await axios.post(
+      "http://localhost:5000/api/gemini/chat",
+      { prompt },
+      { timeout: 15000 }
+    );
 
-      const aiResponse = response.data.candidates[0].content.parts[0].text;
-      return aiResponse.trim();
-
-    } catch (error) {
-      console.error('Gemini Chat Error:', error);
-      return this.getMockChatResponse(userMessage);
-    }
+    return response.data.text?.trim() || this.getMockChatResponse(userMessage);
+  } catch (error) {
+    console.error("Chat error:", error);
+    return this.getMockChatResponse(userMessage);
   }
+}
+
 
   // FIXED: Updated to use correct demographic field names and add age/gender-specific context
   buildMedicalPrompt(patientData) {
